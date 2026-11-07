@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Stack FITS Images</title>
+    <link rel="stylesheet" type="text/css" href="{{ url_for('static', filename='css/styles.css') }}">
+</head>
+
+<body class="stack-page">
+    <div id="stack-wrapper">
+        <form id="settings" class="panel" novalidate action="{{ url_for('stack_job', job_id=job_id) }}" method="post">
+            <h1>Stack settings</h1>
+            {% if summary %}
+            <div class="summary">
+                {% for label, value in summary %}
+                <span class="chip"><span class="chip-label">{{ label }}</span> {{ value }}</span>
+                {% endfor %}
+            </div>
+            {% endif %}
+
+            {% for e in errors %}<p class="error">{{ e }}</p>{% endfor %}
+            {% for w in warnings %}<p class="warning">{{ w }}</p>{% endfor %}
+
+            <h2>Files</h2>
+            <table class="files">
+                <thead>
+                    <tr><th>File</th><th>Wavelength</th><th class="color-col">Colour</th><th>Weight</th></tr>
+                </thead>
+                <tbody>
+                {% for f in files %}
+                    <tr>
+                        <td>
+                            <div class="fname" title="{{ f.name }}">{{ f.name }}</div>
+                            <div class="meta">{{ f.shape|join(' &times; ')|safe }}{% if f.filter %} &middot; filter {{ f.filter }}{% endif %}</div>
+                        </td>
+                        <td>
+                            {% if f.wavelength_nm %}
+                                {% if f.wavelength_nm >= 1e6 %}{{ '%.3g'|format(f.wavelength_nm / 1e9) }} m
+                                {% elif f.wavelength_nm >= 1000 %}{{ '%.3g'|format(f.wavelength_nm / 1000) }} &micro;m
+                                {% else %}{{ '%.4g'|format(f.wavelength_nm) }} nm{% endif %}
+                                <div class="meta">{{ f.wavelength_source }}</div>
+                            {% else %}
+                                <span class="meta">not found in header</span>
+                            {% endif %}
+                        </td>
+                        <td class="color-col">
+                            <input type="color" name="color_{{ loop.index0 }}" value="{{ f.color }}" data-auto="{{ f.auto_color }}">
+                            <button type="button" class="small reset-color" title="Reset to wavelength colour">auto</button>
+                        </td>
+                        <td>
+                            <div class="weight">
+                                <input type="range" min="0" max="3" step="0.05" value="{{ f.weight }}" data-pair="weight_{{ loop.index0 }}">
+                                <input type="number" name="weight_{{ loop.index0 }}" min="0" max="100" step="any" value="{{ f.weight }}">
+                            </div>
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+            <p class="hint">Weight 0 leaves a file out of the stack.</p>
+
+            <h2>Output</h2>
+            <div class="row">
+                <label><input type="radio" name="mode" value="color" {% if settings.mode == 'color' %}checked{% endif %}> Colour</label>
+                <label><input type="radio" name="mode" value="monochrome" {% if settings.mode == 'monochrome' %}checked{% endif %}> Monochrome</label>
+            </div>
+
+            <h2>Algorithm</h2>
+            <div class="row">
+                <label><input type="radio" name="algorithm" value="linear" {% if settings.algorithm == 'linear' %}checked{% endif %}> Weighted mean</label>
+                <label><input type="radio" name="algorithm" value="lupton" {% if settings.algorithm == 'lupton' %}checked{% endif %}> Lupton (asinh)</label>
+            </div>
+
+            <div class="algo-opts" data-algo="linear">
+                <label>Stretch
+                    <select name="stretch">
+                        {% for s in ['linear', 'sqrt', 'asinh', 'log'] %}
+                        <option value="{{ s }}" {% if settings.stretch == s %}selected{% endif %}>{{ s }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+            </div>
+            <div class="algo-opts" data-algo="lupton">
+                <label>Q (softening) <input type="number" name="lupton_q" step="any" min="0" value="{{ settings.lupton_q }}"></label>
+                <label>Stretch <input type="number" name="lupton_stretch" step="any" min="0.0001" value="{{ settings.lupton_stretch }}"></label>
+                <label>Minimum <input type="number" name="lupton_minimum" step="any" value="{{ settings.lupton_minimum }}"></label>
+            </div>
+
+            <h2>Other</h2>
+            <div class="row">
+                <label><input type="checkbox" name="normalize" {% if settings.normalize %}checked{% endif %}> Normalise each file (0.5&ndash;99.5 percentile)</label>
+            </div>
+            <div class="row">
+                <label>Smoothing &sigma; (px) <input type="number" name="smoothing" step="any" min="0" max="20" value="{{ settings.smoothing }}"></label>
+            </div>
+
+            <div class="actions">
+                <input type="submit" value="Stack">
+                <a class="return" href="/">Upload new files</a>
+            </div>
+        </form>
+
+        <div id="right-col">
+            <div id="preview" class="panel">
+                {% if image_url %}
+                    <img src="{{ image_url }}" alt="Stacked image">
+                    <a class="return" href="{{ image_url }}" download="stacked_image.png">Download PNG</a>
+                {% else %}
+                    <p class="hint">Adjust the settings and press <b>Stack</b> to see the result.</p>
+                {% endif %}
+            </div>
+
+            <div class="panel">
+                <h2 class="first">Observation details</h2>
+                <div class="obs-grid">
+                {% for f in files %}
+                    <div class="obs-card">
+                        <div class="obs-title">
+                            <span class="swatch" style="background: {{ f.color }}"></span>
+                            <span class="fname" title="{{ f.name }}">{{ f.name }}</span>
+                        </div>
+                        {% if f.header %}
+                        <dl>
+                            {% if f.filter %}<dt>Filter</dt><dd>{{ f.filter }}</dd>{% endif %}
+                            {% for label, value in f.header %}
+                            <dt>{{ label }}</dt><dd>{{ value }}</dd>
+                            {% endfor %}
+                        </dl>
+                        {% else %}
+                        <p class="hint">No observation details found in the header.</p>
+                        {% endif %}
+                    </div>
+                {% endfor %}
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // Keep weight slider and number box in sync
+        document.querySelectorAll('input[type=range][data-pair]').forEach(function (range) {
+            var box = document.querySelector('input[name="' + range.dataset.pair + '"]');
+            range.addEventListener('input', function () { box.value = range.value; });
+            box.addEventListener('input', function () { range.value = box.value; });
+        });
+
+        // Reset a colour to the one derived from its wavelength
+        document.querySelectorAll('.reset-color').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var input = btn.parentElement.querySelector('input[type=color]');
+                input.value = input.dataset.auto;
+            });
+        });
+
+        // Show only the options for the chosen algorithm; dim colours in monochrome
+        var form = document.getElementById('settings');
+        function refresh() {
+            var algo = form.querySelector('input[name=algorithm]:checked').value;
+            form.querySelectorAll('.algo-opts').forEach(function (el) {
+                el.style.display = el.dataset.algo === algo ? '' : 'none';
+            });
+            var mono = form.querySelector('input[name=mode]:checked').value === 'monochrome';
+            form.querySelectorAll('.color-col').forEach(function (el) {
+                el.classList.toggle('disabled', mono);
+            });
+        }
+        form.addEventListener('change', refresh);
+        refresh();
+    </script>
+</body>
+</html>

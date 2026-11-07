@@ -7,15 +7,15 @@
     <link rel="stylesheet" type="text/css" href="{{ url_for('static', filename='css/styles.css') }}">
 </head>
 
-<body>
+<body class="home">
     <div id="wrapper">
         <div id="left">
             <h1>Upload FITS files</h1>
             <form action="/upload" method="post" enctype="multipart/form-data">
-                <input type="file" name="files[]" multiple accept=".fits">
+                <input type="file" name="files[]" multiple accept=".fits,.fit,.fts">
                 <input type="submit" value="Upload">
             </form>
-            <h4>Upload .fits files in order of highest to lowest filter value</h4>
+            {% if error %}<p class="error">{{ error }}</p>{% endif %}
         </div>
         <div id="right">
             <div id="bgimg">
