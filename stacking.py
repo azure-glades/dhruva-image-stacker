@@ -2,6 +2,17 @@
 
 Kept separate from the Flask routes in app.py so it can be reused / tested
 without a web server.
+
+Memory notes
+------------
+* Files are opened memory-mapped and only the first 2-D plane of a cube is
+  read (via ``hdu.section``), so large cubes are never loaded whole.
+* Header inspection (``read_fits_info``) never touches pixel data.
+* Images are processed as float32 and streamed one at a time into a fixed
+  set of accumulators, so peak memory is roughly 5 image planes (3 colour
+  accumulators + current image + 1 scratch buffer) regardless of how many
+  files are stacked.
+* Normalisation, stretching and smoothing work in place.
 """
 import re
 
@@ -12,6 +23,14 @@ from astropy.visualization import make_lupton_rgb
 from scipy.ndimage import gaussian_filter
 
 SPEED_OF_LIGHT = 299_792_458.0  # m/s
+
+# Working precision for pixel data. float32 is plenty for display output and
+# halves memory compared with float64.
+DTYPE = np.float32
+
+# Percentiles are estimated from a strided sample of at most this many pixels.
+# Set to None for exact percentiles over the full image (slower, more memory).
+PERCENTILE_SAMPLE = 2_000_000
 
 # ---------------------------------------------------------------------------
 # Wavelength / frequency detection from FITS headers
@@ -182,8 +201,13 @@ def detect_wavelength(headers):
 
 
 def _image_hdu(hdul):
+    """First HDU holding >= 2-D image data, decided from the header alone
+    (accessing ``hdu.data`` would read the whole array)."""
     for hdu in hdul:
-        if hdu.is_image and hdu.data is not None and hdu.data.ndim >= 2:
+        if not hdu.is_image:
+            continue
+        shape = hdu.shape
+        if len(shape) >= 2 and all(s > 0 for s in shape):
             return hdu
     raise ValueError('no 2-D image data found')
 
@@ -293,13 +317,13 @@ def header_details(headers):
 
 
 def read_fits_info(path):
-    """Read header information needed to configure the stack."""
-    with fits.open(path, memmap=False) as hdul:
+    """Read header information needed to configure the stack (no pixel data is read)."""
+    with fits.open(path, memmap=True) as hdul:
         hdu = _image_hdu(hdul)
         headers = [hdu.header] if hdu is hdul[0] else [hdu.header, hdul[0].header]
         wavelength, source = detect_wavelength(headers)
         filter_name = next((str(h[k]).strip() for h in headers for k in FILTER_KEYS if k in h), '')
-        shape = tuple(int(s) for s in hdu.data.shape)
+        shape = tuple(int(s) for s in hdu.shape)
         details = header_details(headers)
     return {
         'wavelength_nm': wavelength,
@@ -310,14 +334,21 @@ def read_fits_info(path):
     }
 
 
-def load_image(path):
-    """Load the first 2-D image in a FITS file as float64 (first plane of cubes)."""
-    with fits.open(path, memmap=False) as hdul:
-        data = np.asarray(_image_hdu(hdul).data, dtype=np.float64)
-    data = np.squeeze(data)
-    while data.ndim > 2:
-        data = data[0]
-    return np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
+def load_image(path, dtype=DTYPE):
+    """Load the first 2-D plane of the first image HDU as a writable, native
+    ``dtype`` array. Only that plane is read from disk, even for large cubes."""
+    with fits.open(path, memmap=True) as hdul:
+        hdu = _image_hdu(hdul)
+        index = (0,) * (len(hdu.shape) - 2) + (slice(None), slice(None))
+        try:
+            raw = hdu.section[index]          # lazy: reads (and scales) just this plane
+        except (AttributeError, TypeError):
+            raw = hdu.data[index]
+        # Copy into native byte order / dtype; detaches from the memmap.
+        data = np.array(raw, dtype=dtype)
+        del raw
+    np.nan_to_num(data, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+    return data
 
 
 # ---------------------------------------------------------------------------
@@ -405,27 +436,45 @@ def _span(p):
 # Stacking
 # ---------------------------------------------------------------------------
 
+def _percentiles(img, pcts):
+    """Percentiles of `img`, estimated from a strided sample when it is large."""
+    flat = img.reshape(-1)
+    if PERCENTILE_SAMPLE and flat.size > PERCENTILE_SAMPLE:
+        flat = flat[::flat.size // PERCENTILE_SAMPLE]
+    return np.percentile(flat, pcts)
+
+
 def normalize(img, low_pct=0.5, high_pct=99.5):
-    """Background-subtract and scale so the high percentile maps to 1 (values above 1 kept)."""
-    lo, hi = np.percentile(img, [low_pct, high_pct])
+    """Background-subtract and scale so the high percentile maps to 1 (values above 1 kept).
+
+    Works IN PLACE on a float array and returns it.
+    """
+    lo, hi = _percentiles(img, [low_pct, high_pct])
     if hi <= lo:
         hi = lo + 1.0
-    return np.clip((img - lo) / (hi - lo), 0, None)
+    img -= float(lo)
+    img *= float(1.0 / (hi - lo))
+    np.maximum(img, 0, out=img)
+    return img
 
 
 def apply_stretch(img, stretch):
-    img = np.clip(img, 0, None)
+    """Apply a display stretch and clip to 0-1. Works IN PLACE and returns `img`."""
+    np.maximum(img, 0, out=img)
     if stretch == 'sqrt':
-        out = np.sqrt(img)
+        np.sqrt(img, out=img)
     elif stretch == 'asinh':
         a = 10.0
-        out = np.arcsinh(a * img) / np.arcsinh(a)
+        img *= a
+        np.arcsinh(img, out=img)
+        img *= float(1.0 / np.arcsinh(a))
     elif stretch == 'log':
         a = 1000.0
-        out = np.log1p(a * img) / np.log1p(a)
-    else:
-        out = img
-    return np.clip(out, 0, 1)
+        img *= a
+        np.log1p(img, out=img)
+        img *= float(1.0 / np.log1p(a))
+    np.minimum(img, 1, out=img)
+    return img
 
 
 def stack(paths, colors, weights, *, monochrome=False, algorithm='linear',
@@ -436,54 +485,79 @@ def stack(paths, colors, weights, *, monochrome=False, algorithm='linear',
     colors   : list of (r, g, b) floats in 0-1, one per file (ignored when monochrome)
     weights  : list of non-negative floats, one per file (0 excludes a file)
     Returns (rgb_uint8, warnings).
+
+    Images are loaded one at a time and added straight into per-channel
+    accumulators, so memory does not grow with the number of files.
     """
     warnings = []
     use = [i for i, w in enumerate(weights) if w > 0]
     if not use:
         raise ValueError('All weights are zero - give at least one file a weight above 0.')
 
-    images, ref_shape = [], None
-    for i in use:
-        img = load_image(paths[i])
-        if ref_shape is None:
-            ref_shape = img.shape
-        elif img.shape != ref_shape:
-            warnings.append(f'File {i + 1} was {img.shape[1]}x{img.shape[0]} and was resized to '
-                            f'{ref_shape[1]}x{ref_shape[0]} (images are not aligned/registered).')
-            img = cv.resize(img.astype(np.float32), (ref_shape[1], ref_shape[0]),
-                            interpolation=cv.INTER_AREA).astype(np.float64)
-        if normalize_inputs:
-            img = normalize(img)
-        else:
-            img = np.clip(img, 0, None)
-        images.append(img)
-
     w = np.array([weights[i] for i in use], dtype=np.float64)
 
+    # Per-file, per-channel coefficients, computed up front so each image can
+    # be folded into the accumulators and discarded immediately.
     if monochrome:
-        gray = sum(wi * img for wi, img in zip(w, images)) / w.sum()
-        channels = [gray, gray, gray]
+        coeffs = (w / w.sum())[:, None]                            # (n, 1)
     else:
         c = np.array([colors[i] for i in use], dtype=np.float64)  # (n, 3)
         contribution = (w[:, None] * c).sum(axis=0)                # total weight per channel
         scale = contribution.max()
         if scale <= 0:
             raise ValueError('All selected colours are black - pick at least one non-black colour.')
-        channels = [sum(w[k] * c[k, ch] * images[k] for k in range(len(images))) / scale
-                    for ch in range(3)]
+        coeffs = w[:, None] * c / scale                            # (n, 3)
+    n_ch = coeffs.shape[1]
+
+    acc = tmp = ref_shape = None
+    for k, i in enumerate(use):
+        img = load_image(paths[i])
+        if ref_shape is None:
+            ref_shape = img.shape
+            acc = np.zeros((n_ch,) + ref_shape, dtype=DTYPE)
+            tmp = np.empty(ref_shape, dtype=DTYPE)
+        elif img.shape != ref_shape:
+            warnings.append(f'File {i + 1} was {img.shape[1]}x{img.shape[0]} and was resized to '
+                            f'{ref_shape[1]}x{ref_shape[0]} (images are not aligned/registered).')
+            img = cv.resize(img, (ref_shape[1], ref_shape[0]), interpolation=cv.INTER_AREA)
+
+        if normalize_inputs:
+            normalize(img)
+        else:
+            np.maximum(img, 0, out=img)
+
+        for ch in range(n_ch):
+            coef = coeffs[k, ch]
+            if coef == 0:
+                continue
+            np.multiply(img, DTYPE(coef), out=tmp)
+            acc[ch] += tmp
+        del img
 
     if smoothing > 0:
-        channels = [gaussian_filter(ch, sigma=smoothing) for ch in channels]
+        for ch in range(n_ch):
+            gaussian_filter(acc[ch], sigma=smoothing, output=tmp)
+            acc[ch] = tmp
+    del tmp
 
+    # FITS row 0 is the bottom of the image; flip for display (via views, no copies).
     if algorithm == 'lupton':
-        rgb = make_lupton_rgb(channels[0], channels[1], channels[2],
+        planes = [acc[0]] * 3 if monochrome else [acc[0], acc[1], acc[2]]
+        rgb = make_lupton_rgb(*(p[::-1] for p in planes),
                               minimum=lupton_minimum, stretch=lupton_stretch, Q=lupton_q)
+        rgb = np.ascontiguousarray(rgb)
     else:
-        rgb = np.stack([apply_stretch(ch, stretch) for ch in channels], axis=-1)
-        rgb = (rgb * 255).round().astype(np.uint8)
+        rgb = np.empty(ref_shape + (3,), dtype=np.uint8)
+        for ch in range(n_ch):
+            plane = apply_stretch(acc[ch], stretch)
+            plane *= 255
+            np.rint(plane, out=plane)
+            if monochrome:
+                rgb[...] = plane[::-1, :, None]
+            else:
+                rgb[..., ch] = plane[::-1]
 
-    # FITS row 0 is the bottom of the image; flip for display.
-    return np.ascontiguousarray(np.flipud(rgb)), warnings
+    return rgb, warnings
 
 
 def save_png(rgb, path):
